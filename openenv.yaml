@@ -1,0 +1,6 @@
+spec_version: 1
+name: customer-support-env
+type: environment
+runtime: docker
+app: server.app:main
+port: 7860
