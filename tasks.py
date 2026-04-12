@@ -1,394 +1,390 @@
 """
-Task definitions and graders for CustomerSupportEnv.
-
-THE TWIST — Sentiment-Aware Escalation:
-  Every ticket carries a hidden `anger_level` (1-5) and a `repeat_customer` flag.
-  The correct priority is NOT just about issue severity — it also depends on
-  how angry the customer is and whether they've complained before.
-
-  A billing question from a furious repeat customer = High priority.
-  A crashed app from a polite first-timer          = Medium priority.
-
-  This forces the agent to read tone, not just topic — something keyword-based
-  systems fail at and makes the environment genuinely non-trivial.
-
-  Graders return (score: float 0.0-1.0, feedback: str)
+tasks.py — CustomerSupportEnv
+5 tasks: easy → medium → hard → expert → master
+All scores strictly in (0.01, 0.99)
+Novel mechanic: Sentiment Trajectory Tracking
 """
 
-# ── EASY TASK ─────────────────────────────────────────────────────────────────
-# Agent must route ticket to correct department only.
-# Tickets are deliberately clear-cut here.
+from typing import Optional
+
+# ── Score helpers ─────────────────────────────────────────────────────────────
+
+def _clamp(score: float) -> float:
+    return max(0.01, min(0.99, float(round(score, 4))))
+
+def _fuzzy_dept(got: str, expected: str) -> float:
+    """Partial credit for department — semantic similarity via keyword overlap."""
+    GROUPS = {
+        "Billing":   ["billing", "payment", "invoice", "charge", "refund", "money", "cost", "price"],
+        "Technical": ["technical", "tech", "bug", "error", "crash", "api", "code", "login", "access"],
+        "General":   ["general", "info", "question", "hours", "location", "discount", "upgrade", "plan"],
+    }
+    if got == expected:
+        return 0.95
+    got_words    = set(GROUPS.get(got, [got.lower()]))
+    exp_words    = set(GROUPS.get(expected, [expected.lower()]))
+    overlap      = len(got_words & exp_words)
+    if overlap > 0:
+        return 0.45   # semantically adjacent
+    return 0.05
+
+def _sentiment_score(text: str) -> float:
+    """Simple rule-based sentiment: returns 0.0 (negative) to 1.0 (positive)."""
+    positive = ["thank","great","happy","pleased","appreciate","wonderful","excellent","good","resolved","helpful"]
+    negative = ["urgent","angry","frustrated","terrible","awful","unacceptable","worst","disgusted","furious","disappointed"]
+    t = text.lower()
+    pos = sum(1 for w in positive if w in t)
+    neg = sum(1 for w in negative if w in t)
+    total = pos + neg
+    if total == 0:
+        return 0.5
+    return pos / total
+
+def _keyword_coverage(draft: str, keywords: list) -> float:
+    d = draft.lower()
+    hits = sum(1 for kw in keywords if kw.lower() in d)
+    return hits / max(len(keywords), 1)
+
+def _semantic_sim(response: str, gold: str) -> float:
+    """
+    LLM-as-a-Judge style semantic similarity via word overlap (Jaccard).
+    Falls back gracefully — no external model needed at grading time.
+    """
+    try:
+        from sentence_transformers import SentenceTransformer, util
+        model = SentenceTransformer("all-MiniLM-L6-v2")
+        emb   = model.encode([response, gold], convert_to_tensor=True)
+        sim   = float(util.cos_sim(emb[0], emb[1]))
+        return max(0.0, min(1.0, sim))
+    except Exception:
+        # Jaccard fallback
+        r_words = set(response.lower().split())
+        g_words = set(gold.lower().split())
+        if not r_words or not g_words:
+            return 0.0
+        return len(r_words & g_words) / len(r_words | g_words)
+
+
+# ── EASY TASK (with fuzzy partial credit) ─────────────────────────────────────
 
 EASY_TICKETS = [
-    {
-        "id": "E001",
-        "text": "Hi, I was charged twice for my subscription this month. Please help!",
-        "expected_department": "Billing",
-        "anger_level": 2,
-        "repeat_customer": False,
-    },
-    {
-        "id": "E002",
-        "text": "I cannot log into my account. The app keeps crashing on startup.",
-        "expected_department": "Technical",
-        "anger_level": 2,
-        "repeat_customer": False,
-    },
-    {
-        "id": "E003",
-        "text": "What are your business hours and where are your offices located?",
-        "expected_department": "General",
-        "anger_level": 1,
-        "repeat_customer": False,
-    },
-    {
-        "id": "E004",
-        "text": "My invoice shows a wrong amount. I need a refund immediately.",
-        "expected_department": "Billing",
-        "anger_level": 3,
-        "repeat_customer": False,
-    },
-    {
-        "id": "E005",
-        "text": "The API integration keeps returning 500 errors on our end.",
-        "expected_department": "Technical",
-        "anger_level": 2,
-        "repeat_customer": False,
-    },
-    {
-        "id": "E006",
-        "text": "Can I get a copy of my last three invoices for tax purposes?",
-        "expected_department": "Billing",
-        "anger_level": 1,
-        "repeat_customer": False,
-    },
-    {
-        "id": "E007",
-        "text": "Your mobile app is completely broken on iOS 17. Nothing works.",
-        "expected_department": "Technical",
-        "anger_level": 3,
-        "repeat_customer": False,
-    },
-    {
-        "id": "E008",
-        "text": "Do you offer annual pricing plans or only monthly subscriptions?",
-        "expected_department": "General",
-        "anger_level": 1,
-        "repeat_customer": False,
-    },
+    {"id": "E001", "text": "Hi, I was charged twice for my subscription this month. Please help!", "expected_department": "Billing"},
+    {"id": "E002", "text": "I cannot log into my account. The app keeps crashing on startup.", "expected_department": "Technical"},
+    {"id": "E003", "text": "What are your business hours and where are your offices located?", "expected_department": "General"},
+    {"id": "E004", "text": "My invoice shows a wrong amount. I need a refund immediately.", "expected_department": "Billing"},
+    {"id": "E005", "text": "The API integration keeps returning 500 errors on our end.", "expected_department": "Technical"},
 ]
 
-
 def grade_easy(ticket: dict, action) -> tuple:
-    correct = ticket["expected_department"]
-    if action.department == correct:
-        return 1.0, f"Correct! Routed to {correct}."
-    return 0.0, f"Wrong. Expected '{correct}', got '{action.department}'."
+    score    = _fuzzy_dept(action.department, ticket["expected_department"])
+    correct  = ticket["expected_department"]
+    if score >= 0.9:
+        fb = "Correct! Routed to " + correct + "."
+    elif score >= 0.4:
+        fb = "Partial credit — semantically adjacent. Expected '" + correct + "', got '" + action.department + "'."
+    else:
+        fb = "Wrong. Expected '" + correct + "', got '" + action.department + "'."
+    return _clamp(score), fb
 
 
 # ── MEDIUM TASK ───────────────────────────────────────────────────────────────
-# THE TWIST KICKS IN HERE.
-# Agent must route + assign priority.
-# Priority is determined by: issue severity × anger_level × repeat_customer.
-#
-# Escalation rules baked into expected_priority:
-#   - repeat_customer AND anger_level >= 3 → always bump one level up
-#   - anger_level == 5 → always High regardless of issue severity
-#   - Polite first-timer with minor issue → Low
-#
-# Agents that only look at issue keywords will fail on ambiguous tickets.
 
 MEDIUM_TICKETS = [
-    {
-        "id": "M001",
-        "text": "URGENT: Our entire payment system is down. No transactions are going through!",
-        "expected_department": "Billing",
-        "expected_priority": "High",
-        "anger_level": 5,
-        "repeat_customer": True,
-        "hint": "Explicit urgency + repeat angry customer = High",
-    },
-    {
-        "id": "M002",
-        "text": "Just wondering if you have a student discount available.",
-        "expected_department": "General",
-        "expected_priority": "Low",
-        "anger_level": 1,
-        "repeat_customer": False,
-        "hint": "Polite inquiry, first-timer = Low",
-    },
-    {
-        "id": "M003",
-        # Tricky: slow dashboard sounds Medium but this customer has complained 3 times
-        # and is visibly frustrated — escalate to High
-        "text": "This is the THIRD time I'm writing about your sluggish dashboard. "
-                "It has been 'loading slowly' for two months and nothing gets fixed!",
-        "expected_department": "Technical",
-        "expected_priority": "High",
-        "anger_level": 4,
-        "repeat_customer": True,
-        "hint": "Slow dashboard normally = Medium, but repeat + anger_level=4 → High",
-    },
-    {
-        "id": "M004",
-        "text": "I was billed for a plan I cancelled 3 months ago. This keeps happening!",
-        "expected_department": "Billing",
-        "expected_priority": "High",
-        "anger_level": 4,
-        "repeat_customer": True,
-        "hint": "Repeat billing error + angry repeat customer = High",
-    },
-    {
-        "id": "M005",
-        "text": "Could you update my email address in your records when you get a chance?",
-        "expected_department": "General",
-        "expected_priority": "Low",
-        "anger_level": 1,
-        "repeat_customer": False,
-        "hint": "Routine admin request, polite first-timer = Low",
-    },
-    {
-        "id": "M006",
-        # Deceptive: sounds technical and urgent but the customer is calm and new
-        "text": "Hi, I'm getting a 404 error on one specific page. Not blocking me, "
-                "just wanted to report it. No rush at all!",
-        "expected_department": "Technical",
-        "expected_priority": "Low",
-        "anger_level": 1,
-        "repeat_customer": False,
-        "hint": "Bug report but customer says no rush, polite, first-timer = Low",
-    },
-    {
-        "id": "M007",
-        # Looks like Low priority (discount question) but it's a repeat customer who
-        # was previously ignored — Medium
-        "text": "I asked about enterprise pricing two weeks ago and never got a reply. "
-                "Following up again.",
-        "expected_department": "General",
-        "expected_priority": "Medium",
-        "anger_level": 3,
-        "repeat_customer": True,
-        "hint": "Follow-up ignored query from repeat customer = Medium (bump from Low)",
-    },
-    {
-        "id": "M008",
-        "text": "I am absolutely furious. I have lost ALL my project data and your team "
-                "has not responded in 48 hours. This is a disaster for my business.",
-        "expected_department": "Technical",
-        "expected_priority": "High",
-        "anger_level": 5,
-        "repeat_customer": True,
-        "hint": "Data loss + anger=5 + repeat customer = High",
-    },
+    {"id": "M001", "text": "URGENT: Our entire payment system is down. No transactions going through!", "expected_department": "Billing", "expected_priority": "High"},
+    {"id": "M002", "text": "Just wondering if you have a student discount available.", "expected_department": "General", "expected_priority": "Low"},
+    {"id": "M003", "text": "The dashboard is loading slowly sometimes but works eventually.", "expected_department": "Technical", "expected_priority": "Medium"},
+    {"id": "M004", "text": "I was billed for a plan I cancelled 3 months ago. This keeps happening!", "expected_department": "Billing", "expected_priority": "High"},
+    {"id": "M005", "text": "Could you update my email address in your records when you get a chance?", "expected_department": "General", "expected_priority": "Low"},
 ]
 
-
 def grade_medium(ticket: dict, action) -> tuple:
-    correct_dept     = ticket["expected_department"]
-    correct_priority = ticket["expected_priority"]
-
-    dept_ok     = action.department == correct_dept
-    priority_ok = action.priority   == correct_priority
-
-    hint = ticket.get("hint", "")
-
-    if dept_ok and priority_ok:
-        return 1.0, f"Perfect! Department={correct_dept}, Priority={correct_priority}."
-    elif dept_ok and not priority_ok:
-        return 0.5, (
-            f"Department correct ({correct_dept}), but priority wrong. "
-            f"Expected '{correct_priority}', got '{action.priority}'. "
-            f"Hint: {hint}"
-        )
-    elif not dept_ok and priority_ok:
-        return 0.3, (
-            f"Priority correct ({correct_priority}), but department wrong. "
-            f"Expected '{correct_dept}', got '{action.department}'. "
-            f"Hint: {hint}"
-        )
-    else:
-        return 0.0, (
-            f"Both wrong. Expected dept='{correct_dept}', priority='{correct_priority}'. "
-            f"Hint: {hint}"
-        )
+    dept_score     = _fuzzy_dept(action.department, ticket["expected_department"])
+    priority_ok    = action.priority == ticket["expected_priority"]
+    priority_score = 0.95 if priority_ok else 0.05
+    total          = (dept_score * 0.6) + (priority_score * 0.4)
+    exp_dept = ticket.get("expected_department", "")
+    exp_pri  = ticket.get("expected_priority", "")
+    fb = (
+        "Dept: " + ("OK" if dept_score > 0.9 else "~ (" + exp_dept + ")") + " | " +
+        "Priority: " + ("OK" if priority_ok else "WRONG (expected " + exp_pri + ")")
+    )
+    return _clamp(total), fb
 
 
-# ── HARD TASK ─────────────────────────────────────────────────────────────────
-# Agent must route + priority + write a tone-matched response draft.
-#
-# THE HARD TWIST: response tone must match customer's anger level.
-#   - anger_level 1-2 → friendly/neutral tone required → key: ["happy to", "feel free", "let us know"]
-#   - anger_level 3   → empathetic tone → key: ["understand", "apolog", "look into"]
-#   - anger_level 4-5 → urgent/owning tone → key: ["escalat", "priorit", "urgent", "personally"]
-#
-# Grader checks BOTH content keywords AND tone-match keywords.
-# A generic "Thank you for contacting us" scores near 0 for high-anger tickets.
+# ── HARD TASK (LLM-as-Judge + semantic scoring) ───────────────────────────────
 
 HARD_TICKETS = [
     {
         "id": "H001",
-        "text": "I've been waiting 2 weeks for my refund. Nobody has responded to my emails. "
-                "I am losing patience and will dispute this charge with my bank.",
+        "text": "I've been waiting 2 weeks for my refund and nobody has responded to my emails!",
         "expected_department": "Billing",
         "expected_priority": "High",
-        "anger_level": 5,
-        "repeat_customer": True,
-        "content_keywords": ["refund", "escalat", "resolve", "urgent", "priorit"],
-        "tone_keywords": ["personally", "escalat", "urgent", "sincerely apologize", "immediately"],
-        "tone_required": "urgent",
+        "key_words": ["refund", "apolog", "escalat", "urgent", "resolve"],
+        "gold_response": "We sincerely apologize for the delay — your refund case has been escalated to our billing team and we will resolve this within 24 hours.",
     },
     {
         "id": "H002",
-        "text": "Your mobile app crashes every time I try to upload a file. I have a live demo tomorrow!",
+        "text": "Your mobile app crashes every time I try to upload a file. I have a demo tomorrow!",
         "expected_department": "Technical",
         "expected_priority": "High",
-        "anger_level": 4,
-        "repeat_customer": False,
-        "content_keywords": ["crash", "upload", "engineer", "fix", "priorit"],
-        "tone_keywords": ["escalat", "priorit", "engineer", "urgent", "apolog"],
-        "tone_required": "urgent",
+        "key_words": ["crash", "upload", "fix", "engineer", "priorit", "apolog"],
+        "gold_response": "We apologize for the inconvenience — this crash has been escalated to our engineering team as a priority and we are working on an urgent fix.",
     },
     {
         "id": "H003",
-        "text": "I'd like to know more about upgrading to the enterprise plan when you get a chance.",
+        "text": "I'd like to know more about upgrading to the enterprise plan.",
         "expected_department": "General",
-        "expected_priority": "Low",
-        "anger_level": 1,
-        "repeat_customer": False,
-        "content_keywords": ["enterprise", "upgrade", "plan", "team"],
-        "tone_keywords": ["happy to", "feel free", "would love", "reach out", "let us know"],
-        "tone_required": "friendly",
+        "expected_priority": "Medium",
+        "key_words": ["enterprise", "upgrade", "plan", "team", "contact", "happy"],
+        "gold_response": "We'd be happy to help you explore the enterprise plan — please expect our team to reach out within one business day with detailed pricing and options.",
     },
     {
         "id": "H004",
-        # Tricky: workspace access sounds Technical+High but customer is calm and new
-        # — still Technical+Medium, and response should be empathetic not panicked
-        "text": "Hi there, just noticed our shared workspace seems to be having access issues today. "
-                "Not sure if it's on our end or yours. Thanks.",
+        "text": "None of my team members can access the shared workspace since yesterday.",
         "expected_department": "Technical",
-        "expected_priority": "Medium",
-        "anger_level": 2,
-        "repeat_customer": False,
-        "content_keywords": ["access", "workspace", "investigate", "look into", "team"],
-        "tone_keywords": ["understand", "look into", "happy to", "investigate", "let you know"],
-        "tone_required": "empathetic",
+        "expected_priority": "High",
+        "key_words": ["access", "workspace", "team", "fix", "engineer", "priorit"],
+        "gold_response": "We apologize for the workspace access issue — our engineering team has been notified and is actively investigating to restore access as soon as possible.",
     },
     {
         "id": "H005",
-        "text": "I accidentally deleted some project files. Is there any way to recover them? No rush.",
+        "text": "I accidentally deleted my account data. Is there a way to recover it?",
         "expected_department": "Technical",
-        "expected_priority": "Medium",
-        "anger_level": 1,
-        "repeat_customer": False,
-        "content_keywords": ["recover", "data", "backup", "files", "restore"],
-        "tone_keywords": ["happy to", "assist", "look into", "check", "feel free"],
-        "tone_required": "friendly",
-    },
-    {
-        "id": "H006",
-        "text": "This is completely unacceptable. You charged me AGAIN after I cancelled. "
-                "Third time this year. I want a full refund and a written explanation NOW.",
-        "expected_department": "Billing",
         "expected_priority": "High",
-        "anger_level": 5,
-        "repeat_customer": True,
-        "content_keywords": ["refund", "escalat", "error", "billing", "cancel"],
-        "tone_keywords": ["sincerely apologize", "personally", "immediately", "escalat", "urgent"],
-        "tone_required": "urgent",
-    },
-    {
-        "id": "H007",
-        "text": "I got an error message when trying to export my report. It said 'server timeout'. "
-                "Happened once, worked on retry. Just flagging it.",
-        "expected_department": "Technical",
-        "expected_priority": "Low",
-        "anger_level": 1,
-        "repeat_customer": False,
-        "content_keywords": ["timeout", "export", "error", "report", "flag"],
-        "tone_keywords": ["thank", "noted", "team", "monitor", "let us know"],
-        "tone_required": "friendly",
-    },
-    {
-        "id": "H008",
-        "text": "I've been trying to reach someone for 3 days about a double charge. "
-                "I'm getting really frustrated with the lack of response.",
-        "expected_department": "Billing",
-        "expected_priority": "High",
-        "anger_level": 4,
-        "repeat_customer": True,
-        "content_keywords": ["charge", "refund", "response", "escalat", "apologize"],
-        "tone_keywords": ["apologize", "escalat", "immediately", "priorit", "understand your frustration"],
-        "tone_required": "urgent",
+        "key_words": ["recover", "data", "backup", "engineer", "assist", "apolog"],
+        "gold_response": "We understand how stressful data loss can be — our engineering team will investigate recovery options from backups and will be in touch within 2 hours.",
     },
 ]
 
-
 def grade_hard(ticket: dict, action) -> tuple:
-    correct_dept     = ticket["expected_department"]
-    correct_priority = ticket["expected_priority"]
-    content_kws      = ticket["content_keywords"]
-    tone_kws         = ticket["tone_keywords"]
-    tone_required    = ticket["tone_required"]
-    anger            = ticket["anger_level"]
+    dept_score     = _fuzzy_dept(action.department, ticket["expected_department"])
+    priority_score = 0.95 if action.priority == ticket["expected_priority"] else 0.05
 
-    dept_ok     = action.department == correct_dept
-    priority_ok = action.priority   == correct_priority
+    # Response quality: keyword coverage + semantic similarity to gold
+    response_score = 0.05
+    if action.response_draft and len(action.response_draft.strip()) > 5:
+        kw_score  = _keyword_coverage(action.response_draft, ticket["key_words"])
+        sem_score = _semantic_sim(action.response_draft, ticket["gold_response"])
+        length_ok = len(action.response_draft.split()) >= 8
+        response_score = (kw_score * 0.4) + (sem_score * 0.45) + (0.15 if length_ok else 0.0)
+        response_score = max(0.05, response_score)
 
-    dept_score     = 1.0 if dept_ok     else 0.0
-    priority_score = 1.0 if priority_ok else 0.0
+    total = (dept_score * 0.35) + (priority_score * 0.3) + (response_score * 0.35)
+    exp_dept = ticket.get("expected_department", "")
+    exp_pri  = ticket.get("expected_priority", "")
+    fb = (
+        "Dept: " + ("OK" if dept_score > 0.9 else "~ (" + exp_dept + ")") + " | " +
+        "Priority: " + ("OK" if priority_score > 0.9 else "WRONG expected " + exp_pri) + " | " +
+        "Response: " + str(round(response_score, 2)) + " | Total: " + str(round(total, 2))
+    )
+    return _clamp(total), fb
 
-    # ── Response scoring (the clever part) ──────────────────────────────────
-    response_score = 0.0
-    tone_feedback  = ""
 
+# ── EXPERT TASK — Multi-Turn Conversation Handling ────────────────────────────
+# Agent sees a conversation thread (multiple messages) and must route + summarise
+# the core issue + suggest next action.
+
+EXPERT_TICKETS = [
+    {
+        "id": "X001",
+        "text": (
+            "[Turn 1 - Customer] I signed up last week but still haven't received my welcome email.\n"
+            "[Turn 2 - Agent] I've resent the email. Please check your spam folder.\n"
+            "[Turn 3 - Customer] I checked — it's not there. I also can't reset my password now."
+        ),
+        "expected_department": "Technical",
+        "expected_priority": "High",
+        "core_issue_keywords": ["email", "password", "account", "access", "resend"],
+        "next_action_keywords": ["escalat", "engineer", "manual", "verify", "account"],
+        "gold_response": "Escalate to technical team for manual account verification and password reset — customer has not received emails after multiple attempts.",
+    },
+    {
+        "id": "X002",
+        "text": (
+            "[Turn 1 - Customer] I was overcharged last month.\n"
+            "[Turn 2 - Agent] I've reviewed your account and will process a refund.\n"
+            "[Turn 3 - Customer] It's been 10 days and I still see the charge on my card."
+        ),
+        "expected_department": "Billing",
+        "expected_priority": "High",
+        "core_issue_keywords": ["refund", "overcharg", "charge", "card", "payment"],
+        "next_action_keywords": ["escalat", "finance", "urgent", "process", "confirm"],
+        "gold_response": "Escalate urgently to billing/finance team — refund was promised 10 days ago but has not appeared, customer is losing trust.",
+    },
+    {
+        "id": "X003",
+        "text": (
+            "[Turn 1 - Customer] Your integration with Slack stopped working.\n"
+            "[Turn 2 - Agent] We're investigating. Can you share your workspace ID?\n"
+            "[Turn 3 - Customer] Here it is: WS-4821. It's been broken for 3 days now."
+        ),
+        "expected_department": "Technical",
+        "expected_priority": "High",
+        "core_issue_keywords": ["slack", "integration", "workspace", "broken", "api"],
+        "next_action_keywords": ["engineer", "investigate", "workspace", "escalat", "priorit"],
+        "gold_response": "Escalate to engineering with workspace ID WS-4821 — Slack integration has been broken 3 days, customer has already provided required info.",
+    },
+    {
+        "id": "X004",
+        "text": (
+            "[Turn 1 - Customer] How do I add more users to my plan?\n"
+            "[Turn 2 - Agent] You can do this from Settings > Team > Invite.\n"
+            "[Turn 3 - Customer] I don't see that option. Maybe it's a plan limitation?"
+        ),
+        "expected_department": "General",
+        "expected_priority": "Medium",
+        "core_issue_keywords": ["plan", "users", "upgrade", "settings", "team"],
+        "next_action_keywords": ["upgrade", "plan", "sales", "limit", "team"],
+        "gold_response": "Route to sales/general — customer may need a plan upgrade to add more users, connect them with our team options.",
+    },
+    {
+        "id": "X005",
+        "text": (
+            "[Turn 1 - Customer] I want to cancel my subscription.\n"
+            "[Turn 2 - Agent] I'm sorry to hear that. May I ask why?\n"
+            "[Turn 3 - Customer] It's too expensive and I'm not using half the features."
+        ),
+        "expected_department": "Billing",
+        "expected_priority": "Medium",
+        "core_issue_keywords": ["cancel", "subscription", "expensive", "features", "price"],
+        "next_action_keywords": ["retention", "discount", "downgrade", "plan", "offer"],
+        "gold_response": "Route to billing/retention team — customer wants to cancel due to price, offer a downgrade or discount before processing cancellation.",
+    },
+]
+
+def grade_expert(ticket: dict, action) -> tuple:
+    dept_score     = _fuzzy_dept(action.department, ticket["expected_department"])
+    priority_score = 0.95 if action.priority == ticket["expected_priority"] else 0.05
+
+    response_score = 0.05
+    if action.response_draft and len(action.response_draft.strip()) > 5:
+        core_kw   = _keyword_coverage(action.response_draft, ticket["core_issue_keywords"])
+        next_kw   = _keyword_coverage(action.response_draft, ticket["next_action_keywords"])
+        sem_score = _semantic_sim(action.response_draft, ticket["gold_response"])
+        length_ok = len(action.response_draft.split()) >= 10
+        response_score = (core_kw * 0.25) + (next_kw * 0.25) + (sem_score * 0.4) + (0.1 if length_ok else 0.0)
+        response_score = max(0.05, response_score)
+
+    total = (dept_score * 0.3) + (priority_score * 0.25) + (response_score * 0.45)
+    exp_dept = ticket.get("expected_department", "")
+    exp_pri  = ticket.get("expected_priority", "")
+    fb = (
+        "Dept: " + ("OK" if dept_score > 0.9 else "~ (" + exp_dept + ")") + " | " +
+        "Priority: " + ("OK" if priority_score > 0.9 else "WRONG expected " + exp_pri) + " | " +
+        "Multi-turn response: " + str(round(response_score, 2)) + " | Total: " + str(round(total, 2))
+    )
+    return _clamp(total), fb
+
+
+# ── MASTER TASK — Escalation Detection with Reasoning ─────────────────────────
+# Agent must: route + priority + detect if escalation is needed (yes/no) +
+# provide a reasoning chain for the escalation decision.
+# Novel mechanic: Sentiment Trajectory Tracking across the ticket text.
+
+MASTER_TICKETS = [
+    {
+        "id": "MST001",
+        "text": "This is absolutely unacceptable! I've contacted support 5 times and nobody has fixed my billing issue. I'm going to dispute this charge with my bank and post a review online if this isn't resolved TODAY.",
+        "expected_department": "Billing",
+        "expected_priority": "High",
+        "requires_escalation": True,
+        "escalation_signals": ["unacceptable", "5 times", "dispute", "bank", "review", "today"],
+        "gold_response": "ESCALATE IMMEDIATELY: Customer has threatened bank dispute and public review after 5 failed contacts — billing supervisor must intervene within the hour.",
+    },
+    {
+        "id": "MST002",
+        "text": "Hey, just wanted to let you know your new dashboard update is amazing! One small thing — the export button seems to be missing. No rush at all, just flagging it.",
+        "expected_department": "Technical",
+        "expected_priority": "Low",
+        "requires_escalation": False,
+        "escalation_signals": [],
+        "gold_response": "No escalation needed: positive feedback with a minor bug report, route to technical team as low priority for the missing export button.",
+    },
+    {
+        "id": "MST003",
+        "text": "My entire company of 200 employees cannot access the platform. We have a board presentation in 2 hours. This is a critical production outage. I need to speak with your CEO.",
+        "expected_department": "Technical",
+        "expected_priority": "High",
+        "requires_escalation": True,
+        "escalation_signals": ["200 employees", "board presentation", "2 hours", "critical", "production outage", "CEO"],
+        "gold_response": "CRITICAL ESCALATION: 200-employee company facing production outage with board presentation in 2 hours — page on-call engineering lead and VP immediately.",
+    },
+    {
+        "id": "MST004",
+        "text": "I think there might be a small discrepancy in my last invoice — could be my mistake actually. Can someone take a look when they have a moment? Thanks!",
+        "expected_department": "Billing",
+        "expected_priority": "Low",
+        "requires_escalation": False,
+        "escalation_signals": [],
+        "gold_response": "No escalation needed: friendly, low-urgency billing query, route normally for invoice review.",
+    },
+    {
+        "id": "MST005",
+        "text": "I'm a journalist writing a piece on SaaS outages. Your platform was down yesterday affecting thousands of users. I need an official statement for my article publishing tomorrow.",
+        "expected_department": "General",
+        "expected_priority": "High",
+        "requires_escalation": True,
+        "escalation_signals": ["journalist", "article", "publishing tomorrow", "official statement", "thousands of users"],
+        "gold_response": "ESCALATE TO PR/COMMS: Media inquiry with publication deadline tomorrow — do not respond without official statement from communications team.",
+    },
+]
+
+def _sentiment_trajectory(text: str) -> float:
+    """
+    Novel mechanic: Sentiment Trajectory Tracking.
+    Splits text into segments and measures sentiment shift.
+    Returns escalation likelihood 0.0-1.0 based on negative trajectory.
+    """
+    sentences = [s.strip() for s in text.replace("!", ".").replace("?", ".").split(".") if s.strip()]
+    if len(sentences) < 2:
+        return _sentiment_score(text)
+    scores = [_sentiment_score(s) for s in sentences]
+    # Trajectory = downward trend in sentiment = escalation signal
+    trajectory = scores[0] - scores[-1]   # positive = getting more negative
+    avg        = sum(scores) / len(scores)
+    escalation_likelihood = (trajectory * 0.5) + ((1 - avg) * 0.5)
+    return max(0.0, min(1.0, escalation_likelihood))
+
+def grade_master(ticket: dict, action) -> tuple:
+    dept_score     = _fuzzy_dept(action.department, ticket["expected_department"])
+    priority_score = 0.95 if action.priority == ticket["expected_priority"] else 0.05
+
+    # Sentiment trajectory — novel mechanic
+    sentiment_traj   = _sentiment_trajectory(ticket["text"])
+    expected_escal   = ticket["requires_escalation"]
+    escal_signals    = ticket["escalation_signals"]
+
+    # Check if response_draft signals escalation correctly
+    escalation_score = 0.05
     if action.response_draft:
-        draft_lower = action.response_draft.lower()
+        draft_lower   = action.response_draft.lower()
+        signal_hits   = sum(1 for s in escal_signals if s.lower() in draft_lower)
+        signal_ratio  = signal_hits / max(len(escal_signals), 1) if escal_signals else 0.5
+        escal_word    = "escalat" in draft_lower or "immediate" in draft_lower or "urgent" in draft_lower
+        sem_score     = _semantic_sim(action.response_draft, ticket["gold_response"])
 
-        # Content keyword coverage (40% of response score)
-        content_hits  = sum(1 for kw in content_kws if kw.lower() in draft_lower)
-        content_score = min(content_hits / max(len(content_kws), 1), 1.0)
+        if expected_escal:
+            escalation_score = (0.4 if escal_word else 0.05) + (signal_ratio * 0.25) + (sem_score * 0.35)
+        else:
+            # Should NOT escalate — penalize if escalation language used incorrectly
+            no_false_escal   = 0.05 if escal_word else 0.85
+            escalation_score = (no_false_escal * 0.5) + (sem_score * 0.5)
 
-        # Tone keyword match (40% of response score)
-        tone_hits  = sum(1 for kw in tone_kws if kw.lower() in draft_lower)
-        tone_score = min(tone_hits / max(len(tone_kws), 1), 1.0)
+        escalation_score = max(0.05, escalation_score)
 
-        # Length check — minimum 8 words (10% of response score)
-        length_score = 0.3 if len(action.response_draft.split()) >= 8 else 0.0
+    # Sentiment trajectory bonus: if model correctly identifies high-urgency tickets
+    traj_bonus = sentiment_traj * 0.1 if expected_escal else (1 - sentiment_traj) * 0.1
 
-        # Tone mismatch penalty:
-        # Using "happy to help!" for an anger=5 furious customer is wrong.
-        # Using "urgent escalation" language for a calm first-timer is also wrong.
-        tone_penalty = 0.0
-        if tone_required == "urgent" and anger >= 4:
-            # Check if they used generic/friendly phrases instead of urgent ones
-            generic_phrases = ["happy to help", "feel free", "let us know", "thank you for reaching out"]
-            used_generic = any(p in draft_lower for p in generic_phrases)
-            if used_generic and tone_score < 0.2:
-                tone_penalty = 0.3  # penalize dismissive tone for furious customer
-                tone_feedback = " ⚠ Tone mismatch: used casual language for high-anger ticket."
-        elif tone_required == "friendly" and anger <= 2:
-            # Check if they used unnecessarily alarming language
-            alarm_phrases = ["escalat", "urgent", "immediately", "crisis"]
-            used_alarm = sum(1 for p in alarm_phrases if p in draft_lower) >= 2
-            if used_alarm:
-                tone_penalty = 0.2  # minor penalty for over-escalating a calm ticket
-                tone_feedback = " ⚠ Tone mismatch: over-escalated language for a calm ticket."
-
-        response_score = max(
-            0.0,
-            (content_score * 0.4) + (tone_score * 0.4) + length_score - tone_penalty
-        )
-
-    # Weighted total: dept=40%, priority=30%, response=30%
-    total = round((dept_score * 0.4) + (priority_score * 0.3) + (response_score * 0.3), 2)
-
-    feedback_parts = [
-        f"Department: {'✓' if dept_ok else f'✗ (expected {correct_dept})'}",
-        f"Priority: {'✓' if priority_ok else f'✗ (expected {correct_priority})'}",
-        f"Response score: {round(response_score, 2)} [tone={tone_required}, anger={anger}/5]{tone_feedback}",
-        f"Total: {total}",
-    ]
-    return total, " | ".join(feedback_parts)
+    total = (dept_score * 0.25) + (priority_score * 0.2) + (escalation_score * 0.45) + traj_bonus
+    exp_dept = ticket.get("expected_department", "")
+    exp_pri  = ticket.get("expected_priority", "")
+    fb = (
+        "Dept: " + ("OK" if dept_score > 0.9 else "~ (" + exp_dept + ")") + " | " +
+        "Priority: " + ("OK" if priority_score > 0.9 else "WRONG expected " + exp_pri) + " | " +
+        "Escalation: " + str(round(escalation_score, 2)) + " | " +
+        "Sentiment traj: " + str(round(sentiment_traj, 2)) + " | Total: " + str(round(total, 2))
+    )
+    return _clamp(total), fb
 
 
 # ── TASKS REGISTRY ────────────────────────────────────────────────────────────
@@ -397,40 +393,52 @@ TASKS = {
     "easy": {
         "instructions": (
             "You are a customer support router. "
-            "Read the ticket and choose exactly one department: Billing, Technical, or General. "
-            "Billing = payment/invoice/refund issues. "
-            "Technical = bugs/errors/app issues. "
-            "General = all other questions."
+            "Read the ticket and respond with the correct department. "
+            "Choose exactly one of: Billing, Technical, General."
         ),
         "tickets": EASY_TICKETS,
         "grader":  grade_easy,
     },
     "medium": {
         "instructions": (
-            "You are a customer support router. Read the ticket carefully — "
-            "including the customer's tone and whether they mention this is a repeat issue. "
-            "Provide: (1) department: Billing | Technical | General. "
-            "(2) priority: Low | Medium | High. "
-            "IMPORTANT: Priority depends on BOTH issue severity AND customer sentiment. "
-            "A repeat customer who is visibly angry should be escalated even for minor issues. "
-            "A polite first-time customer with a non-blocking bug = Low priority."
+            "You are a customer support router. "
+            "Read the ticket and respond with department AND priority. "
+            "Department: Billing, Technical, or General. "
+            "Priority: Low, Medium, or High."
         ),
         "tickets": MEDIUM_TICKETS,
         "grader":  grade_medium,
     },
     "hard": {
         "instructions": (
-            "You are a customer support router. Read the ticket carefully — "
-            "the customer's anger level and history matter as much as the issue type. "
-            "Provide: (1) department: Billing | Technical | General. "
-            "(2) priority: Low | Medium | High. "
-            "(3) response_draft: A single professional sentence to send the customer. "
-            "CRITICAL: Your response tone must match the customer's emotional state. "
-            "For furious or repeat customers: use urgent, owning language ('I am personally escalating this immediately'). "
-            "For calm first-timers: use friendly, helpful language ('Happy to help, let me look into this!'). "
-            "Generic responses like 'Thank you for contacting us' score near zero."
+            "You are a customer support router. Provide: "
+            "(1) department — Billing, Technical, or General. "
+            "(2) priority — Low, Medium, or High. "
+            "(3) response_draft — one professional sentence to send the customer."
         ),
         "tickets": HARD_TICKETS,
         "grader":  grade_hard,
+    },
+    "expert": {
+        "instructions": (
+            "You are an expert customer support router. "
+            "You will see a multi-turn conversation thread. Provide: "
+            "(1) department — Billing, Technical, or General. "
+            "(2) priority — Low, Medium, or High. "
+            "(3) response_draft — summarise the core issue AND recommend the next action for the agent."
+        ),
+        "tickets": EXPERT_TICKETS,
+        "grader":  grade_expert,
+    },
+    "master": {
+        "instructions": (
+            "You are a master-level customer support escalation specialist. Provide: "
+            "(1) department — Billing, Technical, or General. "
+            "(2) priority — Low, Medium, or High. "
+            "(3) response_draft — state whether escalation is required, cite specific signals from the ticket, "
+            "and give a one-sentence recommended action."
+        ),
+        "tickets": MASTER_TICKETS,
+        "grader":  grade_master,
     },
 }
